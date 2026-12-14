@@ -4,6 +4,7 @@ import { Download, Smartphone, CreditCard } from "lucide-react";
 import { useState, useEffect } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import type { PaymentProvider } from "@/lib/payment-config";
+import { isJwtExpired } from "@/lib/utils/jwt-utils";
 
 interface DownloadButtonProps {
   fileUrl: string;
@@ -35,68 +36,21 @@ export default function DownloadButton({
   const searchParams = useSearchParams();
   const router = useRouter();
 
-  const performDownload = async () => {
-    setLoading(true);
-    try {
-      const token = (typeof window !== 'undefined' && window.localStorage)
-        ? localStorage.getItem(`download-token-${resourceId}`)
-        : null;
-      const downloadUrl = `/api/resources/${resourceId}/download${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+  const performDownload = () => {
+    const token = (typeof window !== 'undefined' && window.localStorage)
+      ? localStorage.getItem(`download-token-${resourceId}`)
+      : null;
 
-      const downloadResponse = await fetch(downloadUrl, {
-        method: 'POST',
-        credentials: 'include'
-      });
-
-      if (downloadResponse.ok) {
-        const contentType = downloadResponse.headers.get('content-type');
-
-        if (contentType && contentType.includes('application/json')) {
-          const error = await downloadResponse.json();
-          console.error('Download error:', error);
-          if (error.error?.includes('token') && typeof window !== 'undefined' && window.localStorage) {
-            localStorage.removeItem(`download-token-${resourceId}`);
-            router.refresh();
-          }
-          return;
-        }
-
-        const blob = await downloadResponse.blob();
-        const contentDisposition = downloadResponse.headers.get('content-disposition');
-        let fileName = 'download.pdf';
-
-        if (contentDisposition) {
-          const filenameMatch = contentDisposition.match(/filename="([^"]+)"/);
-          if (filenameMatch && filenameMatch[1]) {
-            fileName = filenameMatch[1];
-          }
-        }
-
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = fileName;
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-
-        setTimeout(() => {
-          document.body.removeChild(a);
-          window.URL.revokeObjectURL(blobUrl);
-        }, 100);
-      } else {
-        const error = await downloadResponse.json();
-        console.error('Download error:', error);
-        if (error.error?.includes('token') && typeof window !== 'undefined' && window.localStorage) {
-          localStorage.removeItem(`download-token-${resourceId}`);
-          router.refresh();
-        }
-      }
-    } catch (error) {
-      console.error('Download error:', error);
-    } finally {
-      setLoading(false);
+    // Check token expiry client-side so an expired token doesn't leave the
+    // user staring at a JSON error page after navigation.
+    if (isPaid && token && isJwtExpired(token)) {
+      localStorage.removeItem(`download-token-${resourceId}`);
+      router.refresh();
+      return;
     }
+
+    const downloadUrl = `/api/resources/${resourceId}/download${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    window.location.assign(downloadUrl);
   };
 
   const issueDownloadToken = async (reference: string, provider: PaymentProvider) => {
@@ -148,8 +102,6 @@ export default function DownloadButton({
       url.searchParams.delete('reference');
       url.searchParams.delete('provider');
       window.history.replaceState({}, '', url.toString());
-
-      await performDownload();
     } catch (error) {
       console.error('Payment completion error:', error);
       setErrorMessage(error instanceof Error ? error.message : 'Failed to authorize download. Please try again.');
@@ -326,7 +278,7 @@ export default function DownloadButton({
         <div className="flex flex-col space-y-3">
           {isPaid && (
             <div className="bg-blue-50 border border-blue-200 text-blue-700 px-4 py-3 rounded text-sm">
-              The PDF will download automatically upon payment.
+              After payment, tap Download to save the file to your device.
             </div>
           )}
           {activeProvider === 'mpesa' && (
@@ -406,13 +358,13 @@ export default function DownloadButton({
 
       {paymentStatus === "success" && (
         <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-3 rounded text-sm">
-          Payment successful! Starting download...
+          Payment successful! Tap Download to save your file.
         </div>
       )}
 
       <button
         onClick={handleDownload}
-        disabled={loading || paymentStatus === "success" || paymentStatus === "redirecting"}
+        disabled={loading || paymentStatus === "redirecting"}
         className={`inline-flex items-center justify-center px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 ${className}`}
       >
         {loading ? (
@@ -433,7 +385,7 @@ export default function DownloadButton({
 
       {isPaid && !hasValidToken && (
         <div className="bg-blue-50 border border-blue-200 text-blue-700 px-4 py-3 rounded text-sm">
-          The PDF will download automatically upon payment.
+          After payment, tap Download to save the file to your device.
         </div>
       )}
     </div>
