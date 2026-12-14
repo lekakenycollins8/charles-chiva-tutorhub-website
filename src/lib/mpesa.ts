@@ -19,6 +19,13 @@ const getBaseUrl = () => {
   return MPESA_BASE_URL.replace(/\/$/, "");
 };
 
+const MPESA_TIMEOUT_MS = 15000;
+
+// OAuth tokens are valid for ~1 hour; cache them to avoid an auth call on
+// every STK push / status query (also reduces Apigee rate-limit pressure).
+let cachedAccessToken: string | null = null;
+let tokenExpiresAt = 0;
+
 // Get transaction type based on environment and whether we have a till number
 const getTransactionType = () => {
   // Production with Till Number uses CustomerBuyGoodsOnline
@@ -29,48 +36,46 @@ const getTransactionType = () => {
   return 'CustomerPayBillOnline';
 };
 
-// Generate OAuth access token
+// Generate OAuth access token (cached until shortly before expiry)
 export async function generateAccessToken() {
+  if (cachedAccessToken && Date.now() < tokenExpiresAt) {
+    return cachedAccessToken;
+  }
+
   if (!MPESA_CONSUMER_KEY || !MPESA_CONSUMER_SECRET) {
-    console.error("❌ MPESA_CONSUMER_KEY or MPESA_CONSUMER_SECRET not set");
-    console.error("❌ MPESA_CONSUMER_KEY:", MPESA_CONSUMER_KEY ? `${MPESA_CONSUMER_KEY.substring(0, 7)}...` : 'NOT SET');
-    console.error("❌ MPESA_CONSUMER_SECRET:", MPESA_CONSUMER_SECRET ? `${MPESA_CONSUMER_SECRET.substring(0, 7)}...` : 'NOT SET');
+    console.error("❌ Mpesa credentials not configured");
     throw new Error("Mpesa credentials not configured");
   }
 
-  try {
-    console.log("🔧 Mpesa API: Generating access token");
-    console.log("🔧 Environment:", MPESA_ENVIRONMENT);
-    console.log("🔧 Base URL:", getBaseUrl());
-    console.log("🔧 Consumer Key (first 10 chars):", MPESA_CONSUMER_KEY.substring(0, 10) + '...');
-    console.log("🔧 Consumer Secret (first 10 chars):", MPESA_CONSUMER_SECRET.substring(0, 10) + '...');
-    console.log("🔧 Consumer Key length:", MPESA_CONSUMER_KEY.length);
-    console.log("🔧 Consumer Secret length:", MPESA_CONSUMER_SECRET.length);
+  const auth = Buffer.from(`${MPESA_CONSUMER_KEY}:${MPESA_CONSUMER_SECRET}`).toString('base64');
+  const tokenUrl = `${getBaseUrl()}/oauth/v1/generate?grant_type=client_credentials`;
 
-    const authString = `${MPESA_CONSUMER_KEY}:${MPESA_CONSUMER_SECRET}`;
-    const auth = Buffer.from(authString).toString('base64');
-    console.log("🔧 Auth string (first 20 chars):", authString.substring(0, 20) + '...');
-    console.log("🔧 Auth header (first 20 chars):", auth.substring(0, 20) + '...');
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await axios.get(tokenUrl, {
+        headers: { 'Authorization': `Basic ${auth}` },
+        timeout: MPESA_TIMEOUT_MS,
+      });
 
-    const response = await axios.get(`${getBaseUrl()}/oauth/v1/generate?grant_type=client_credentials`, {
-      headers: {
-        'Authorization': `Basic ${auth}`,
-      },
-    });
-
-    const accessToken = response.data.access_token;
-    console.log("✅ Mpesa API: Access token generated successfully");
-    return accessToken;
-  } catch (error: any) {
-    console.error("❌ Mpesa OAuth error:");
-    console.error("❌ Status:", error?.response?.status);
-    console.error("❌ Status Text:", error?.response?.statusText);
-    console.error("❌ Error Data:", JSON.stringify(error?.response?.data, null, 2));
-    console.error("❌ Error Message:", error?.message);
-    console.error("❌ Request URL:", `${getBaseUrl()}/oauth/v1/generate?grant_type=client_credentials`);
-    console.error("❌ Request Headers:", error?.request?.getHeaders ? error.request.getHeaders() : 'N/A');
-    throw new Error(error?.response?.data?.errorMessage || error?.message || 'Failed to generate Mpesa access token');
+      cachedAccessToken = response.data.access_token;
+      const expiresIn = Number(response.data.expires_in) || 3599;
+      // Refresh 5 minutes before actual expiry
+      tokenExpiresAt = Date.now() + (expiresIn - 300) * 1000;
+      return cachedAccessToken;
+    } catch (error) {
+      lastError = error;
+      const axiosError = error as { code?: string; response?: { status?: number; data?: { errorMessage?: string } } };
+      const retriable =
+        ['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED', 'EAI_AGAIN'].includes(axiosError?.code ?? '') ||
+        ((axiosError?.response?.status ?? 0) >= 500);
+      if (!retriable || attempt === 1) break;
+    }
   }
+
+  const axiosError = lastError as { message?: string; response?: { data?: { errorMessage?: string } } } | null;
+  console.error("❌ Mpesa OAuth error:", axiosError?.message);
+  throw new Error(axiosError?.response?.data?.errorMessage || axiosError?.message || 'Failed to generate Mpesa access token');
 }
 
 // Generate password for STK push (Base64 encoded shortcode + passkey + timestamp)
@@ -157,6 +162,7 @@ export async function initiateSTKPush(params: {
         'Authorization': `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
+      timeout: MPESA_TIMEOUT_MS,
     });
 
     console.log("✅ Mpesa API: STK push initiated successfully");
@@ -201,6 +207,7 @@ export async function queryTransactionStatus(checkoutRequestID: string) {
         'Authorization': `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
+      timeout: MPESA_TIMEOUT_MS,
     });
 
     console.log("✅ Mpesa API: Transaction status queried successfully");
